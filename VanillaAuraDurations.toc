@@ -1,0 +1,10 @@
+## Interface: 11200
+## Title: VanillaAuraDurations
+## Notes: Shows a cooldown swipe + numeric countdown on your current target's debuffs (e.g. Gouge, Rend). Best-effort name-based lookup table since 1.12 exposes no real timer data for anyone but yourself. Built for unmodified WoW 1.12.1 servers such as Kronos.
+## Author: TinSnipGodx
+## Version: 1.0
+
+SpellDurations.lua
+UserOverrides.lua
+core.lua
+frames.lua
