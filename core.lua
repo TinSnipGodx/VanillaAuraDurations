@@ -61,9 +61,39 @@ end
 
 -- name -> function returning the live duration. Checked before falling
 -- back to the plain SpellDurations.lua/UserOverrides.lua table.
+--
+-- Only two talents in all of vanilla 1.12 actually extend the duration of
+-- a named debuff on an enemy target (verified against all 9 class trees):
+--
+--   Rogue  - Improved Gouge (Combat 3/3):  base 4s + 0.5s per rank = 5.5s max
+--   Mage   - Permafrost     (Frost  3/3):  adds +1s per rank to all chill
+--                                           effects (Cone of Cold slow,
+--                                           Frostbolt slow): base 8s → 11s max
+--
+-- Everything else in the game either reduces a cooldown, changes damage/
+-- effect strength, adds a proc, or applies to friendly buffs -- none of
+-- those change how long a debuff name sits on the enemy target icon.
+--
+-- Note: GetTalentInfo() only reads YOUR OWN talent build, so these dynamic
+-- entries only kick in when the player's own character has the talent.
+-- Debuffs applied by party members still fall back to the static table.
 VAD.DynamicDurations = {
+    -- Rogue: Improved Gouge (Combat, 3/3), +0.5s per rank
     ["Gouge"] = function()
         return 4 + (VAD_GetTalentRank("Improved Gouge") * 0.5)
+    end,
+
+    -- Mage: Permafrost (Frost, 3/3), +1s per rank to chill effects
+    -- Cone of Cold applies a chill (slow) that lasts 8s base
+    ["Cone of Cold"] = function()
+        return 8 + VAD_GetTalentRank("Permafrost")
+    end,
+
+    -- Frostbolt's chill (slow) is also a chill effect, 8s base
+    -- Note: the freeze from Frostbite (a separate proc talent) is NOT
+    -- a chill so Permafrost does not extend it -- only the slow is.
+    ["Frostbolt"] = function()
+        return 8 + VAD_GetTalentRank("Permafrost")
     end,
 }
 
