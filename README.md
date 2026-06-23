@@ -1,27 +1,39 @@
 # VanillaAuraDurations
 
-A from-scratch addon for unmodified WoW 1.12.1 (built and tested in mind for **Kronos**) that shows a cooldown swipe + numeric countdown (e.g. `1.5`) on your current enemy target's debuffs — Gouge, Rend, Sunder Armor, and so on. It only touches the Target Frame's debuff icons; it does not track your own buffs/debuffs or party members.
+A from-scratch addon for unmodified WoW 1.12.1 (built and tested for **Kronos**) that shows a cooldown swipe + 1-decimal-place numeric countdown (e.g. `1.5`) on debuff icons in the Target Frame — enemy targets, yourself, and party members.
 
-It is **not** a port of the modern "ClassicAuraDurations" addon — that one depends on the structured combat log (`COMBAT_LOG_EVENT_UNFILTERED`) which does not exist in 1.12. This addon instead drives vanilla's own (much older) swipe widget directly.
+It is **not** a port of the modern "ClassicAuraDurations" addon — that one depends on the structured combat log (`COMBAT_LOG_EVENT_UNFILTERED`) which does not exist in 1.12. This addon drives vanilla's own swipe widget directly and reads debuff names off a hidden scanning tooltip, since `UnitDebuff` in 1.12 never exposes a name or duration for any unit.
 
 ## Install
 
-Copy the `VanillaAuraDurations` folder into `World of Warcraft\Interface\AddOns\`, so you end up with `Interface\AddOns\VanillaAuraDurations\VanillaAuraDurations.toc`. No other dependencies, no SavedVariables, nothing else to configure.
+Copy the `VanillaAuraDurations` folder into `World of Warcraft\Interface\AddOns\`, so you end up with `Interface\AddOns\VanillaAuraDurations\VanillaAuraDurations.toc`. No other dependencies, no SavedVariables, nothing to configure.
 
-## How it works, and how accurate it is
+## How it works
 
-Vanilla's `UnitDebuff` never exposes a name, spell ID, or duration for anyone but yourself — only a texture, stack count, and debuff type. To work around that, the addon reads each debuff's name off a hidden tooltip and looks its duration up. There are two sources for that duration, checked in order:
+**Enemy targets** — the addon hooks `TargetDebuffButton_Update` and reads each visible debuff slot's name via a hidden tooltip. It looks the duration up from two sources:
 
-1. **Talent-aware, live-computed.** A few spells (currently just Gouge) have their duration extended by a talent. Since your own talent ranks are always known to the client (`GetTalentInfo()` works regardless of whether the talent pane is open), the addon computes these for real — e.g. Gouge becomes `4 + (Improved Gouge rank * 0.5)`, so it tracks correctly even if you respec. See `VAD.DynamicDurations` in `core.lua`.
-2. **Static lookup table.** Everything else comes from `SpellDurations.lua`, a ~1,500-entry table adapted from the old Kronos-era community addon *EnemyBuffTimersVanilla*, plus `UserOverrides.lua` for your own corrections/additions (loads after the main table, so it won't get overwritten if that file is ever replaced).
+1. **Talent-aware, live-computed.** Two talents across all of vanilla 1.12 actually extend a named debuff's duration on an enemy target (all nine class trees were checked):
+   - **Rogue — Improved Gouge** (Combat 3/3): base 4s + 0.5s per rank, max 5.5s
+   - **Mage — Permafrost** (Frost 3/3): adds +1s per rank to chill effects (Cone of Cold, Frostbolt slow), base 8s → max 11s
 
-The swipe resets whenever the debuff's name in a given icon slot changes, which reliably catches new applications but can miss a same-debuff refresh that happens before the old one expires (the icon slot doesn't change, so there's nothing to detect). Casting via `/cast` or a macro nudges accuracy further, since the addon catches that cast and forces a reset; plain action-bar clicks aren't hooked (vanilla's `UseAction` hook is known to be unreliable and error-prone, per the old SpellTimer/EnemyBuffTimersVanilla authors' own notes, so it was left out rather than risk Lua errors).
+   Both are computed live via `GetTalentInfo()` so they update automatically on respec.
 
-Any debuff not in the table simply shows no swipe (rather than a wrong one).
+2. **Static lookup table.** Everything else comes from `SpellDurations.lua` (~1,500 entries adapted from *EnemyBuffTimersVanilla*) and `UserOverrides.lua` for personal corrections.
+
+The swipe resets when the debuff name in a slot changes (new application). Casting via `/cast` or a macro also forces a reset. Plain action-bar clicks aren't hooked — vanilla's `UseAction` is known to be error-prone in addon hooks, so it was left out.
+
+**Yourself and party members** — when you target yourself or a party member, the addon tries to show accurate remaining time rather than restarting from the full duration. Two methods are used:
+
+1. **`GetPlayerBuff` scan** (self only): scans the player's own harmful-aura slots by texture match and calls `GetPlayerBuffTimeLeft` for the exact engine-tracked remaining time.
+2. **`UNIT_AURA` first-seen tracking** (self + party1–4): a background frame listens for `UNIT_AURA` events and records the exact time each new debuff texture first appears on the player or a party member. Remaining time is then computed as `staticDuration − (now − firstSeenTime)`. The scan is deferred one frame to avoid a vanilla timing quirk where `UNIT_AURA` can fire before `UnitDebuff` reflects the new state.
+
+Note: if a party member already had a debuff before you joined the party or before the session started, the timer will start from the full static duration on first targeting — there is no API in 1.12 to retrieve remaining time for arbitrary units after the fact.
+
+Any debuff not in the lookup table shows no swipe rather than a wrong one.
 
 ## Adding/correcting durations
 
-Add new entries or fix existing ones in `UserOverrides.lua` (don't edit `SpellDurations.lua` directly, so your changes survive if that file is ever updated):
+Edit `UserOverrides.lua` rather than `SpellDurations.lua` directly, so your corrections survive if the main table is ever updated:
 
 ```lua
 VAD_SpellDurations["Some Spell Name"] = 30  -- seconds
@@ -29,10 +41,11 @@ VAD_SpellDurations["Some Spell Name"] = 30  -- seconds
 
 ## Troubleshooting
 
-If a swipe isn't showing up where you expect one, type `/vad debug` in chat to toggle diagnostic messages. With it on, you'll see a chat line every time the addon reads a target debuff slot, telling you either that it set a swipe, that it saw a name with no matching table entry, or that it couldn't read a name off the tooltip at all. Toggle it off again with the same command once you're done.
+Type `/vad debug` to toggle diagnostic chat messages. With it on, the addon prints what it reads from each debuff slot, which timing path fired, what remaining time was returned, and when the overwrite-detection logic restored a swipe after a target switch.
 
 ## Known limitations
 
-- No spell-rank awareness (besides the one talent-aware case above) — duration is looked up by name only.
-- Same-debuff re-application before expiry won't always reset the timer unless cast via name (see above).
-- Target identity is tracked by name + level (vanilla has no `UnitGUID`), so two identically-named, identically-leveled mobs in the same icon slot at the same moment could theoretically be confused. Rare in practice.
+- Duration is looked up by spell name only — no rank awareness (except the two talent-aware cases above).
+- Same-debuff re-application before expiry won't always reset the timer unless cast via name/macro.
+- Target identity for enemies is tracked by name + level (vanilla has no `UnitGUID`), so two identically-named, same-level mobs in the same debuff slot at the same moment could theoretically be confused. Rare in practice.
+- Party member debuff timing is only accurate from the moment the debuff first appears during your current session.

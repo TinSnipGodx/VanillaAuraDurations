@@ -20,6 +20,13 @@ VAD.RecentCast = nil
 VAD.Debug = false
 VAD.ActiveOverlays = {} -- list of {cd=, text=} pairs, polled to drive the numeric countdown
 
+-- Tracks the exact time each debuff texture first appeared on the player
+-- or a party member, keyed by unit then by texture (lowercase).
+-- Populated by UNIT_AURA events so the timing is known even before we
+-- ever target that unit, giving accurate remaining time instead of
+-- restarting from the full static duration on first targeting.
+VAD.AuraFirstSeen = {}  -- VAD.AuraFirstSeen[unit][texLower] = GetTime() when first seen
+
 function VAD.Print(msg)
     if VAD.Debug and DEFAULT_CHAT_FRAME then
         DEFAULT_CHAT_FRAME:AddMessage("|cff33ff99VAD:|r " .. tostring(msg))
@@ -109,8 +116,166 @@ function VAD_GetSpellDuration(name)
 end
 
 --------------------------------------------------------------------------
--- Shared helpers
+-- Friendly-unit debuff tracking
+--
+-- Two approaches are tried for self ("player"), in order:
+--
+-- 1. GetPlayerBuff scan (self only, exact engine data):
+--    GetPlayerBuff(j,"HARMFUL") iterates the player's own harmful-aura
+--    slots and returns internal buffIndexes. GetPlayerBuffTimeLeft(idx)
+--    gives real remaining time. GetPlayerBuffTexture(idx) gives the icon
+--    texture so we can match against the target frame debuff slot.
+--    This is direct engine data -- no estimation needed.
+--
+-- 2. UNIT_AURA first-seen tracking (self + party):
+--    Listen to UNIT_AURA for "player" and "party1".."party4". Record
+--    GetTime() the moment each debuff texture first appears. On targeting,
+--    compute remaining = staticDuration - (now - firstSeenTime). Same
+--    mechanism as enemy tracking, just event-driven. Used as backup for
+--    self (in case GetPlayerBuff scan fails) and primary for party members
+--    (who have no equivalent of GetPlayerBuff).
+--
+-- Debug: use /vad debug to see which path fires and what it finds.
 --------------------------------------------------------------------------
+
+local function VAD_ScanUnitDebuffs(unit)
+    if not VAD.AuraFirstSeen[unit] then
+        VAD.AuraFirstSeen[unit] = {}
+    end
+    local track = VAD.AuraFirstSeen[unit]
+    local now = GetTime()
+    local seen = {}
+
+    for i = 1, 16 do
+        local tex = UnitDebuff(unit, i)
+        if not tex then break end
+        local texLower = string.lower(tex)
+        seen[texLower] = true
+        if not track[texLower] then
+            track[texLower] = now
+            VAD.Print("AuraTrack: new debuff on " .. unit .. " tex=" .. texLower)
+        end
+    end
+
+    local toRemove = {}
+    for texLower in pairs(track) do
+        if not seen[texLower] then
+            table.insert(toRemove, texLower)
+        end
+    end
+    for _, texLower in ipairs(toRemove) do
+        track[texLower] = nil
+        VAD.Print("AuraTrack: debuff removed from " .. unit .. " tex=" .. texLower)
+    end
+end
+
+-- Delayed-scan helper: UNIT_AURA sometimes fires a fraction before the
+-- API state reflects the new aura, so we defer actual scanning to the
+-- next frame via OnUpdate.
+local VADAuraWatcher = CreateFrame("Frame")
+VADAuraWatcher.pending = {}
+VADAuraWatcher:Hide()
+VADAuraWatcher:SetScript("OnUpdate", function()
+    for unit in pairs(VADAuraWatcher.pending) do
+        VAD_ScanUnitDebuffs(unit)
+    end
+    VADAuraWatcher.pending = {}
+    VADAuraWatcher:Hide()
+end)
+
+VADAuraWatcher:RegisterEvent("UNIT_AURA")
+VADAuraWatcher:RegisterEvent("PARTY_MEMBERS_CHANGED")
+VADAuraWatcher:SetScript("OnEvent", function()
+    if event == "UNIT_AURA" then
+        local unit = arg1
+        if unit == "player" or unit == "party1" or unit == "party2"
+                or unit == "party3" or unit == "party4" then
+            VADAuraWatcher.pending[unit] = true
+            VADAuraWatcher:Show()
+        end
+    elseif event == "PARTY_MEMBERS_CHANGED" then
+        for i = 1, 4 do
+            local unit = "party" .. i
+            if UnitExists(unit) then
+                VADAuraWatcher.pending[unit] = true
+            else
+                VAD.AuraFirstSeen[unit] = nil
+            end
+        end
+        if next(VADAuraWatcher.pending) then
+            VADAuraWatcher:Show()
+        end
+    end
+end)
+
+-- Initial scan for debuffs already present on load / after /reload
+VAD_ScanUnitDebuffs("player")
+
+-- Approach 1 (self only): scan GetPlayerBuff slots by texture match to
+-- get exact engine-tracked remaining time via GetPlayerBuffTimeLeft.
+local function VAD_GetPlayerDebuffTimeByTexture(debuffTexture)
+    if not debuffTexture then return nil end
+    local texLower = string.lower(debuffTexture)
+    for j = 1, 16 do
+        local buffIndex = GetPlayerBuff(j, "HARMFUL")
+        if not buffIndex or buffIndex < 0 then
+            VAD.Print("GetPlayerBuff scan: stopped at j=" .. j .. " (empty slot)")
+            break
+        end
+        local tex = GetPlayerBuffTexture(buffIndex)
+        VAD.Print("GetPlayerBuff scan: j=" .. j .. " buffIndex=" .. buffIndex .. " tex=" .. tostring(tex))
+        if tex and string.lower(tex) == texLower then
+            local timeLeft = GetPlayerBuffTimeLeft(buffIndex)
+            VAD.Print("GetPlayerBuff scan: MATCHED, timeLeft=" .. tostring(timeLeft))
+            if timeLeft and timeLeft > 0 then
+                return timeLeft
+            end
+            return nil
+        end
+    end
+    return nil
+end
+
+-- Approach 2: UNIT_AURA first-seen tracking + static table duration.
+local function VAD_GetFirstSeenRemaining(unit, debuffTexture, debuffName)
+    if not debuffTexture or not debuffName then return nil end
+    local unitTrack = VAD.AuraFirstSeen[unit]
+    if not unitTrack then
+        VAD.Print("GetFirstSeenRemaining: no AuraFirstSeen table for " .. unit)
+        return nil
+    end
+    local texLower = string.lower(debuffTexture)
+    local firstSeen = unitTrack[texLower]
+    if not firstSeen then
+        VAD.Print("GetFirstSeenRemaining: no firstSeen entry for tex=" .. texLower)
+        return nil
+    end
+    local duration = VAD_GetSpellDuration(debuffName)
+    if not duration then
+        VAD.Print("GetFirstSeenRemaining: no static duration for '" .. debuffName .. "'")
+        return nil
+    end
+    local remaining = duration - (GetTime() - firstSeen)
+    VAD.Print("GetFirstSeenRemaining: " .. unit .. " '" .. debuffName .. "' elapsed=" .. string.format("%.1f", GetTime()-firstSeen) .. " duration=" .. duration .. " remaining=" .. string.format("%.1f", remaining))
+    if remaining > 0 then
+        return remaining
+    end
+    return nil
+end
+
+function VAD_GetFriendlyDebuffRemaining(unit, debuffTexture, debuffName)
+    if unit == "player" then
+        -- Try approach 1 first: exact engine data via GetPlayerBuff
+        local exact = VAD_GetPlayerDebuffTimeByTexture(debuffTexture)
+        if exact then
+            VAD.Print("FriendlyRemaining: using GetPlayerBuff result " .. string.format("%.1f", exact) .. "s")
+            return exact
+        end
+        VAD.Print("FriendlyRemaining: GetPlayerBuff returned nil, trying firstSeen")
+    end
+    -- Approach 2: first-seen tracking (all friendly units)
+    return VAD_GetFirstSeenRemaining(unit, debuffTexture, debuffName)
+end
 
 -- A tooltip used only to read the spell name off a buff/debuff index,
 -- since UnitBuff/UnitDebuff in 1.12 only return texture/stacks/type,
@@ -223,11 +388,28 @@ VADTicker:SetScript("OnUpdate", function()
 end)
 
 -- Generic best-effort swipe applier used by the Target Frame hook in
--- frames.lua. Resets the swipe only when the aura name in this slot
--- actually changes, or when we have independent evidence
--- (justCastByPlayer) that it was just (re)applied -- never on every poll,
--- since that would make the swipe never appear to progress.
-function VAD_ApplyAuraSwipe(button, trackTable, trackKey, name, justCastByPlayer)
+-- frames.lua. Resets the swipe when the aura name in a slot changes or
+-- when the player just cast the spell. On the "same debuff still running"
+-- path, restores the overlay from stored tracking data if the shared frame
+-- was repurposed while targeting something else (see notes below).
+--
+-- WHY THIS IS NEEDED:
+-- TargetFrameDebuff1..16 are shared frames -- they always show whatever
+-- the CURRENT target's debuffs are. The vadCD overlay is attached to these
+-- same frames. When you switch to a different target (e.g. yourself), two
+-- things can happen to the overlay on slot 1:
+--   Case A (no debuffs on new target): button:IsShown() is false, we call
+--     VAD_ApplyAuraSwipe with name=nil, which hides vadCD. When you
+--     re-target the original enemy, the slot name hasn't changed so the
+--     "no change" path does nothing -- the overlay stays hidden.
+--   Case B (new target HAS a debuff): button is shown, we call
+--     CooldownFrame_SetTimer with the new debuff's timer data, overwriting
+--     cd.start/cd.duration. When you re-target the original enemy, the
+--     "no change" path again does nothing -- the overlay now shows the
+--     wrong timer (or hides if it expired).
+-- Fix: store start+duration in trackTable[trackKey] and restore the
+-- swipe from there on any re-visit where the name still matches.
+function VAD_ApplyAuraSwipe(button, trackTable, trackKey, name, justCastByPlayer, exactTimeLeft)
     if not button then
         return
     end
@@ -239,9 +421,17 @@ function VAD_ApplyAuraSwipe(button, trackTable, trackKey, name, justCastByPlayer
         return
     end
 
-    local duration = VAD_GetSpellDuration(name)
+    -- exactTimeLeft is supplied when target is the player themselves --
+    -- real engine data via GetPlayerBuff/GetPlayerBuffTimeLeft. For all
+    -- other targets we look up from the static/dynamic duration table.
+    local duration
+    if exactTimeLeft then
+        duration = exactTimeLeft
+    else
+        duration = VAD_GetSpellDuration(name)
+    end
+
     if not duration then
-        -- No known duration for this spell -- don't show a misleading swipe.
         if button.vadCD then
             button.vadCD:Hide()
         end
@@ -252,10 +442,73 @@ function VAD_ApplyAuraSwipe(button, trackTable, trackKey, name, justCastByPlayer
 
     local cd = VAD_GetOrCreateCooldown(button)
     local track = trackTable[trackKey]
-    if (not track) or track.name ~= name or justCastByPlayer then
-        trackTable[trackKey] = { name = name }
-        CooldownFrame_SetTimer(cd, GetTime(), duration, 1)
+
+    if exactTimeLeft then
+        -- Real engine data: keep swipe in sync with actual remaining time.
+        local now = GetTime()
+        local shouldReset = (not track) or track.name ~= name
+        if not shouldReset and track.start and track.duration then
+            local storedRemaining = (track.start + track.duration) - now
+            -- Reset if remaining time has drifted significantly (re-application)
+            shouldReset = math.abs(storedRemaining - exactTimeLeft) > 0.5
+        end
+        -- Also reset if the CD frame's own timer was overwritten while we
+        -- were targeting something else (e.g. an enemy debuff's shorter timer
+        -- replaced this debuff's timer on the shared button frame). This is
+        -- the same check the non-exact path uses, and without it the overlay
+        -- silently runs the wrong timer and hides when that timer expires.
+        if not shouldReset then
+            if not cd:IsShown() then
+                shouldReset = true
+            elseif track and track.start and cd.start ~= track.start then
+                shouldReset = true
+                VAD.Print(trackKey .. ": cd.start mismatch (was overwritten), restoring")
+            end
+        end
+        if shouldReset then
+            local now2 = GetTime()
+            -- CooldownFrame_OnUpdateModel positions the swipe via:
+            --   elapsed = GetTime() - this.start
+            --   SetSequenceTime(0, elapsed * 1000)
+            -- So passing start=now always restarts from 12 o'clock.
+            -- Instead, reconstruct a virtual start time using the total
+            -- static duration so the model seeks to the correct position:
+            --   virtualStart = now - (totalDuration - exactTimeLeft)
+            -- This makes elapsed = totalDuration - exactTimeLeft, placing
+            -- the swipe exactly as far through as the debuff actually is.
+            local totalDuration = VAD_GetSpellDuration(name)
+            local virtualStart, virtualDuration
+            if totalDuration and exactTimeLeft <= totalDuration then
+                virtualStart = now2 - (totalDuration - exactTimeLeft)
+                virtualDuration = totalDuration
+            else
+                -- No static duration or debuff exceeds it: best effort.
+                virtualStart = now2
+                virtualDuration = exactTimeLeft
+            end
+            trackTable[trackKey] = { name = name, start = virtualStart, duration = virtualDuration }
+            CooldownFrame_SetTimer(cd, virtualStart, virtualDuration, 1)
+            VAD.Print(trackKey .. ": self-debuff swipe synced for '" .. name .. "' (" .. string.format("%.1f", exactTimeLeft) .. "s left)")
+        end
+    elseif (not track) or track.name ~= name or justCastByPlayer then
+        -- New debuff or confirmed re-application: start a fresh timer.
+        local now = GetTime()
+        trackTable[trackKey] = { name = name, start = now, duration = duration }
+        CooldownFrame_SetTimer(cd, now, duration, 1)
         VAD.Print(trackKey .. ": swipe set for '" .. name .. "' (" .. duration .. "s)")
+    else
+        -- Same debuff still running. Restore overlay if it was hidden or
+        -- its timer was overwritten while we targeted something else.
+        local remaining = (track.start + track.duration) - GetTime()
+        if remaining > 0 then
+            if not cd:IsShown() or cd.start ~= track.start then
+                CooldownFrame_SetTimer(cd, track.start, track.duration, 1)
+                VAD.Print(trackKey .. ": swipe restored for '" .. name .. "' (" .. string.format("%.1f", remaining) .. "s left)")
+            end
+        else
+            cd:Hide()
+            trackTable[trackKey] = nil
+        end
     end
 end
 
